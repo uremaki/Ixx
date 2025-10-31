@@ -1,0 +1,132 @@
+# learning_auto_loop_bot.py
+# Safe learning demo: bot "replies to itself" in a loop until /stop is received.
+# Default: DRY_RUN=True (no actual Telegram messages sent; prints to console).
+# To actually send messages, set DRY_RUN=False and ensure you understand rate limits.
+
+import threading
+import time
+from telegram.ext import Updater, CommandHandler
+import logging
+import os
+
+# --------------- CONFIG ---------------
+BOT_TOKEN = os.getenv("8247441569:AAGdsILkDLuB87x6GVaDHQW7QArWKUgJgHo", "")   # <-- set this via environment variable
+DRY_RUN = True                           # True = only simulate (console prints). False = actually send.
+MIN_DELAY_SECONDS = 1.0                  # minimum delay between replies (clamped to >=1.0 by default)
+REPLY_TEMPLATE = "Auto-reply loop #{count}: You said -> {orig}"
+# --------------------------------------
+
+# clamp safety
+if MIN_DELAY_SECONDS < 1.0:
+    MIN_DELAY_SECONDS = 1.0
+
+# logging (helpful)
+logging.basicConfig(format='%(asctime)s - %(levelname)s - %(message)s', level=logging.INFO)
+
+class AutoLooper:
+    def __init__(self, updater):
+        self.updater = updater
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.lock = threading.Lock()
+        self.running = False
+        self.orig_message = None
+        self.counter = 0
+
+    def start(self, chat_id, orig_text):
+        with self.lock:
+            if self.running:
+                logging.info("Looper already running.")
+                return False
+            self.stop_event.clear()
+            self.orig_message = orig_text or ""
+            self.counter = 0
+            self.thread = threading.Thread(target=self._loop, args=(chat_id,), daemon=True)
+            self.thread.start()
+            self.running = True
+            logging.info("Looper started.")
+            return True
+
+    def stop(self):
+        with self.lock:
+            if not self.running:
+                logging.info("Looper not running.")
+                return False
+            self.stop_event.set()
+            # wait a short time for thread to end
+            self.thread.join(timeout=5)
+            self.running = False
+            logging.info("Looper stopped.")
+            return True
+
+    def _loop(self, chat_id):
+        """
+        This runs in background thread and repeatedly "replies".
+        In DRY_RUN mode it prints to console. In real mode it sends message using updater.bot.
+        """
+        while not self.stop_event.is_set():
+            self.counter += 1
+            text = REPLY_TEMPLATE.format(count=self.counter, orig=self.orig_message)
+            timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+            if DRY_RUN:
+                print(f"[{timestamp}] DRY_RUN -> would send to chat {chat_id}: {text}")
+            else:
+                try:
+                    # Use updater.bot (synchronous send)
+                    self.updater.bot.send_message(chat_id=chat_id, text=text)
+                    print(f"[{timestamp}] Sent to {chat_id}: {text}")
+                except Exception as e:
+                    print(f"[{timestamp}] Send error: {e}")
+                    # if rate-limited, Telegram API will throw; we backoff a bit
+                    time.sleep(2)
+            # respect minimum delay and allow quick stop
+            for _ in range(int(MIN_DELAY_SECONDS)):
+                if self.stop_event.is_set():
+                    break
+                time.sleep(1)
+            # fractional seconds handled here (if MIN_DELAY_SECONDS not integer)
+            frac = MIN_DELAY_SECONDS - int(MIN_DELAY_SECONDS)
+            if frac and not self.stop_event.is_set():
+                time.sleep(frac)
+
+
+# Setup bot handlers
+def start_command(update, context):
+    chat_id = update.effective_chat.id
+    user = update.effective_user
+    orig = update.message.text or ""
+    # Start looper tied to this chat and originating text
+    started = looper.start(chat_id, orig)
+    if started:
+        update.message.reply_text("Auto-reply loop started. Send /stop to end.")
+    else:
+        update.message.reply_text("Loop already running. Send /stop to end.")
+
+def stop_command(update, context):
+    stopped = looper.stop()
+    if stopped:
+        update.message.reply_text("Auto-reply loop stopped.")
+    else:
+        update.message.reply_text("Looper was not running.")
+
+def status_command(update, context):
+    update.message.reply_text(f"Looper running: {looper.running}, count={looper.counter}")
+
+if __name__ == "__main__":
+    if not BOT_TOKEN:
+        print("Put your BOT_TOKEN in the environment variable BOT_TOKEN before running.")
+        raise SystemExit(1)
+
+    updater = Updater(token=BOT_TOKEN, use_context=True)
+    dp = updater.dispatcher
+
+    looper = AutoLooper(updater)
+
+    dp.add_handler(CommandHandler("start", start_command))
+    dp.add_handler(CommandHandler("stop", stop_command))
+    dp.add_handler(CommandHandler("status", status_command))
+
+    print("Bot (learning demo) starting. DRY_RUN =", DRY_RUN)
+    print("Commands: /start to begin loop, /stop to halt, /status to view status.")
+    updater.start_polling()
+    updater.idle()
